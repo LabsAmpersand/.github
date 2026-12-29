@@ -1,0 +1,20 @@
+# Runs the shared Ampersand Labs checks: https://github.com/LabsAmpersand/.github
+# A Windows app in Rust, extra Ubuntu packages or a build to leave out go under `with:`, for example
+#     with:
+#       rust-runner: windows-latest
+name: Checks
+
+on:
+  push:
+    branches: [$default-branch]
+  pull_request:
+  schedule:
+    - cron: "20 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: LabsAmpersand/.github/.github/workflows/checks.yml@main

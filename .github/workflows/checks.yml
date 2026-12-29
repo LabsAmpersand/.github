@@ -1,0 +1,302 @@
+# The checks every Ampersand Labs repo runs. Other repos call this file, so a change here changes all of them.
+# It looks at what is in the repo and only runs what fits: nothing to configure for most projects.
+name: Shared checks
+
+on:
+  workflow_call:
+    inputs:
+      rust-runner:
+        description: Where to build Rust. Use windows-latest for a Windows app.
+        type: string
+        default: ubuntu-latest
+      apt:
+        description: Extra Ubuntu packages the build needs, separated by spaces.
+        type: string
+        default: ""
+      skip:
+        description: "Build jobs to leave out, separated by spaces: node python rust flutter gradle make"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GITLEAKS: https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+  GITLEAKS_SHA: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  OSV: https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_amd64
+  OSV_SHA: 57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
+  ACTIONLINT: https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+  ACTIONLINT_SHA: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+
+jobs:
+  look:
+    name: See what is here
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      node: ${{ steps.look.outputs.node }}
+      python: ${{ steps.look.outputs.python }}
+      rust: ${{ steps.look.outputs.rust }}
+      flutter: ${{ steps.look.outputs.flutter }}
+      gradle: ${{ steps.look.outputs.gradle }}
+      make: ${{ steps.look.outputs.make }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: look
+        env:
+          SKIP: ${{ inputs.skip }}
+        run: |
+          files=$(git ls-files | grep -vE '(^|/)(node_modules|vendor|third_party|build|dist)/' || true)
+          # folders holding a file with this name, dropping any that sit inside another one in the list
+          folders() { { grep -E "(^|/)$1\$" <<<"$files" || true; } | sed -E 's#(^|/)[^/]*$##; s#^$#.#' | sort -u | awk '{ for (i in top) if (top[i] == "." || index($0 "/", top[i] "/") == 1) next; top[++n] = $0; print }'; }
+          flutter=$(folders 'pubspec\.yaml')
+          # a Flutter app has its own Gradle files, which `flutter` builds
+          outside() { while read -r d; do [ -n "$d" ] || continue; in=0; while read -r f; do [ -n "$f" ] || continue; if [ "$f" = . ] || [[ "$d/" == "$f/"* ]]; then in=1; fi; done <<<"$flutter"; [ "$in" = 1 ] || echo "$d"; done; }
+          give() { if [[ " $SKIP " == *" $1 "* ]]; then v='[]'; else v=$(jq -Rnc '[inputs | select(length > 0)]' <<<"$2"); fi; echo "$1=$v" | tee -a "$GITHUB_OUTPUT"; }
+          give node "$(folders 'package\.json')"
+          give rust "$(folders 'Cargo\.toml')"
+          give flutter "$flutter"
+          give gradle "$(folders 'settings\.gradle(\.kts)?' | outside)"
+          give python "$(grep -qE '\.py$' <<<"$files" && echo . || true)"
+          give make "$(grep -qE '\.(asm|s|S|c|cpp)$' <<<"$files" && [ -z "$flutter" ] && grep -xE 'Makefile' <<<"$files" >/dev/null && echo . || true)"
+
+  secrets:
+    name: No leaked passwords or keys
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Search every commit
+        run: |
+          curl -sSfL "$GITLEAKS" -o "$RUNNER_TEMP/g.tgz" && echo "$GITLEAKS_SHA  $RUNNER_TEMP/g.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/g.tgz" -C "$RUNNER_TEMP" gitleaks
+          if ! "$RUNNER_TEMP/gitleaks" git --redact --no-banner --verbose .; then
+            echo "::error::A password or key is in this repo. Make a new one and switch the old one off first: deleting the file does not remove it from the history."
+            exit 1
+          fi
+      - name: Look for files that should stay private
+        run: |
+          bad=$(git ls-files | grep -iE '(^|/)(\.env([^a-z].*)?|id_(rsa|ed25519)|key\.properties|service-?account[^/]*\.json|[^/]*\.(jks|keystore|p12|pfx|mobileprovision))$' | grep -viE 'example|sample|template|debug\.keystore' || true)
+          if [ -n "$bad" ]; then echo "$bad"; echo "::error::These files usually hold secrets. Take them out and add them to .gitignore."; exit 1; fi
+
+  packages:
+    name: No dangerous packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare with the list of known holes
+        run: |
+          curl -sSfL "$OSV" -o "$RUNNER_TEMP/osv" && echo "$OSV_SHA  $RUNNER_TEMP/osv" | sha256sum -c - && chmod +x "$RUNNER_TEMP/osv"
+          code=0; "$RUNNER_TEMP/osv" scan source -r . --format json --output-file "$RUNNER_TEMP/osv.json" || code=$?
+          if [ "$code" = 128 ]; then echo "No package lists here."; exit 0; fi
+          if [ "$code" -gt 1 ]; then echo "::error::The scanner stopped with code $code."; exit 1; fi
+          list() { jq -r "[.results[]?.packages[]? | . as \$p | .groups[]? | ((.max_severity // \"\") | tonumber? // 0) as \$s | select($1) | \"\(\$p.package.name) \(\$p.package.version): \(.ids[0]) (\(\$s) out of 10)\"] | unique[]" "$RUNNER_TEMP/osv.json"; }
+          small=$(list '$s < 7'); big=$(list '$s >= 7')
+          if [ -n "$small" ]; then echo "$small"; echo "::warning::Some packages have smaller known problems. Update them when you can."; fi
+          if [ -n "$big" ]; then echo "$big"; echo "::error::Some packages have serious known holes. Update them."; exit 1; fi
+
+  files:
+    name: Scripts and workflows are sound
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: No half-finished merges
+        run: if git grep -nIE '^(<{7}|>{7}) '; then echo "::error::A merge was committed before it was finished."; exit 1; fi
+      - name: Shell scripts
+        run: git ls-files -z '*.sh' | xargs -0 -r shellcheck -S error
+      - name: Workflows
+        run: |
+          if [ -z "$(git ls-files '.github/workflows/*.yml' '.github/workflows/*.yaml')" ]; then echo "No workflows here."; exit 0; fi
+          curl -sSfL "$ACTIONLINT" -o "$RUNNER_TEMP/a.tgz" && echo "$ACTIONLINT_SHA  $RUNNER_TEMP/a.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/a.tgz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes=
+          printf 'rules:\n  unpinned-uses:\n    config:\n      policies:\n        "*": ref-pin\n' > "$RUNNER_TEMP/zizmor.yml"
+          pipx run zizmor==1.33.1 --offline --config "$RUNNER_TEMP/zizmor.yml" --min-severity high .github/workflows
+
+  node:
+    name: Node (${{ matrix.dir }})
+    needs: look
+    if: needs.look.outputs.node != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.look.outputs.node) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install
+        run: |
+          if [ -f package-lock.json ]; then npm ci --no-audit --no-fund
+          elif [ -f pnpm-lock.yaml ]; then npx --yes pnpm@10 install --frozen-lockfile
+          elif [ -f yarn.lock ]; then npx --yes yarn@1 install --frozen-lockfile
+          else echo "::warning::No lock file, so everyone can get different package versions. Commit package-lock.json."; npm install --no-audit --no-fund; fi
+      - name: Lint, types, build and tests, where they exist
+        run: |
+          for s in lint typecheck build test; do
+            cmd=$(jq -r --arg s "$s" '.scripts[$s] // ""' package.json)
+            if [ -z "$cmd" ] || [[ "$cmd" == *"no test specified"* ]]; then echo "No $s script."; continue; fi
+            echo "::group::$s"; npm run "$s"; echo "::endgroup::"
+          done
+      - name: Read every plain script for mistakes
+        run: git ls-files -z '*.js' '*.mjs' '*.cjs' | while IFS= read -r -d '' f; do case "$f" in *node_modules/*|*.min.js) ;; *) if grep -qE '<[A-Za-z][^>]*>.*</|<>' "$f" && ! node --check "$f" 2>/dev/null; then echo "Skipped $f (JSX)"; else node --check "$f"; fi ;; esac; done
+
+  python:
+    name: Python
+    needs: look
+    if: needs.look.outputs.python != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Broken code and names that do not exist
+        run: pipx run ruff==0.17.8 check --isolated --select E9,F63,F7,F82 --output-format github .
+      - name: Tests
+        run: |
+          if [ -z "$(git ls-files 'test_*.py' '*/test_*.py' '*_test.py')" ]; then echo "No Python tests."; exit 0; fi
+          python -m pip install -q pytest
+          if [ -f requirements.txt ]; then python -m pip install -q -r requirements.txt; fi
+          if [ -f pyproject.toml ]; then python -m pip install -q -e . || echo "::warning::Could not install the project itself."; fi
+          python -m pytest -q
+
+  rust:
+    name: Rust (${{ matrix.dir }})
+    needs: look
+    if: needs.look.outputs.rust != '[]'
+    runs-on: ${{ inputs.rust-runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.look.outputs.rust) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ matrix.dir }}
+      - name: Extra packages
+        if: runner.os == 'Linux' && inputs.apt != ''
+        env:
+          APT: ${{ inputs.apt }}
+        run: read -ra p <<<"$APT"; sudo apt-get update -qq; sudo apt-get install -y -qq "${p[@]}"
+      - name: Build and test
+        run: cargo test --workspace --all-targets
+
+  flutter:
+    name: Flutter (${{ matrix.dir }})
+    needs: look
+    if: needs.look.outputs.flutter != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.look.outputs.flutter) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+      - run: flutter pub get
+      - name: Errors in the code
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+      - name: Tests
+        run: if [ -n "$(git ls-files 'test/*_test.dart')" ]; then flutter test; else echo "No Flutter tests."; fi
+
+  gradle:
+    name: Java and Android (${{ matrix.dir }})
+    needs: look
+    if: needs.look.outputs.gradle != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.look.outputs.gradle) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - id: java
+        run: |
+          v=$(grep -rhoE 'JavaLanguageVersion\.of\(["'\'']?[0-9]+|jvmToolchain\([0-9]+' --include='*.gradle' --include='*.kts' . | grep -oE '[0-9]+$' | sort -n | tail -1 || true)
+          echo "v=${v:-21}" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ steps.java.outputs.v }}
+      - name: Build and test
+        run: chmod +x gradlew; ./gradlew build --no-daemon
+
+  make:
+    name: Make
+    needs: look
+    if: needs.look.outputs.make != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        env:
+          APT: nasm ${{ inputs.apt }}
+        run: read -ra p <<<"$APT"; sudo apt-get update -qq; sudo apt-get install -y -qq "${p[@]}"; make
+
+  # one result to look at, whatever ran above
+  all:
+    name: All checks
+    if: always()
+    needs: [look, secrets, packages, files, node, python, rust, flutter, gradle, make]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.value.result)\t\(.key)"' <<<"$RESULTS"
+          jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<<"$RESULTS" >/dev/null

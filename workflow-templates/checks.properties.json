@@ -1,0 +1,6 @@
+{
+  "name": "Ampersand Labs checks",
+  "description": "Builds and tests whatever is in the repo, and looks for leaked keys and dangerous packages.",
+  "iconName": "octicon checklist",
+  "categories": ["Automation", "Security"]
+}
