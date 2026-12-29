@@ -1,0 +1,26 @@
+# Every Monday: is there a public repo in the org that forgot the checks? A red run here means yes.
+name: Any repo without checks?
+
+on:
+  schedule:
+    - cron: "40 5 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ORG: ${{ github.repository_owner }}
+        run: |
+          missing=0
+          for r in $(gh api --paginate "orgs/$ORG/repos?type=public" --jq '.[] | select(.archived | not) | select(.fork | not) | .name'); do
+            if [ "$r" = .github ]; then continue; fi
+            if gh api "repos/$ORG/$r/contents/.github/workflows/checks.yml" --silent 2>/dev/null; then echo "$r: has the checks"
+            elif ! gh api "repos/$ORG/$r/commits?per_page=1" --silent 2>/dev/null; then echo "$r: empty"; else echo "::error::$r has no checks. Run scripts/protect.sh $r"; missing=1; fi
+          done
+          exit "$missing"
