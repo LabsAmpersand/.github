@@ -9,6 +9,10 @@ on:
         description: Where to build Rust. Use windows-latest for a Windows app.
         type: string
         default: ubuntu-latest
+      rust-tests:
+        description: Set to false when the tests need something GitHub's computers lack, such as a sound card. It still has to build.
+        type: boolean
+        default: true
       apt:
         description: Extra Ubuntu packages the build needs, separated by spaces.
         type: string
@@ -214,7 +218,10 @@ jobs:
         env:
           APT: ${{ inputs.apt }}
         run: read -ra p <<<"$APT"; sudo apt-get update -qq; sudo apt-get install -y -qq "${p[@]}"
-      - name: Build and test
+      - name: Build, tests included
+        run: cargo test --workspace --all-targets --no-run
+      - name: Test
+        if: inputs.rust-tests
         run: cargo test --workspace --all-targets
 
   flutter:
@@ -237,6 +244,12 @@ jobs:
       - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: stable
+      - name: Stand in for the private .env
+        run: |
+          if [ ! -f .env ] && grep -qE '^\s*-\s*"?\.env"?\s*$' pubspec.yaml; then
+            if [ -f .env.example ]; then cp .env.example .env; else touch .env; fi
+            echo "The app bundles a .env, which is rightly not in the repo. Using a stand-in."
+          fi
       - run: flutter pub get
       - name: Errors in the code
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
