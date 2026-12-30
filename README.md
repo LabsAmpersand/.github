@@ -1,6 +1,8 @@
-# .github
+<p align="center"><img src="profile/img/garage.jpg" width="100%" alt="Ampersand Labs. Three people in red, green and blue hoodies and welding masks build a giant red ampersand in a garage."></p>
 
-What every Ampersand Labs repo shares. The page people see on our profile is [profile/README.md](profile/README.md).
+What every Ampersand Labs repo shares. You're probably looking for [our front page](https://github.com/LabsAmpersand), which lives in [profile/README.md](profile/README.md).
+
+This is a work in progress, like everything else here.
 
 ## The checks
 
