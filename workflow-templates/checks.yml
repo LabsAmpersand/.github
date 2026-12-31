@@ -2,6 +2,7 @@
 # A Windows app in Rust, extra Ubuntu packages or a build to leave out go under `with:`, for example
 #     with:
 #       rust-runner: windows-latest
+#       rust-tests: false
 name: Checks
 
 on:
